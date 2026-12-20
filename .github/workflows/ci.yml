@@ -33,19 +33,38 @@ jobs:
       - name: Run tests
         run: pnpm test
 
-      - name: Pack the adapter
-        if: github.ref_type == 'tag'
+  build:
+    needs: test
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install pnpm
+        run: npm install --global pnpm@latest
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and pack the adapter
         run: |
           version=$(node -p 'require("./package.json").version')
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
             printf 'Tag %s must match package.json version v%s\n' "$GITHUB_REF_NAME" "$version" >&2
             exit 1
           fi
+          pnpm build
           mkdir -p "$RUNNER_TEMP/package"
           pnpm pack --pack-destination "$RUNNER_TEMP/package"
 
       - name: Upload the npm tarball
-        if: github.ref_type == 'tag'
         uses: actions/upload-artifact@v7
         with:
           path: ${{ runner.temp }}/package/*.tgz
