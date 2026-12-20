@@ -18,13 +18,31 @@ services:
       storage-init:
         condition: service_completed_successfully
     stop_grace_period: 25s
-    environment:
-      MARIMOHUB_APP_BASE_URL: http://localhost:${MARIMOHUB_RAW_EXEC_HUB_PORT:-3001}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          nomad node status -self -t '{{if eq .Status "ready"}}{{with index .Drivers "raw_exec"}}{{.Healthy}}{{end}}{{end}}' | grep -qx true
+      interval: 2s
+      timeout: 3s
+      retries: 30
     ports:
       - '127.0.0.1:${MARIMOHUB_RAW_EXEC_HUB_PORT:-3001}:3000'
       - '127.0.0.1:${MARIMOHUB_RAW_EXEC_NOMAD_PORT:-14646}:4646'
     volumes:
       - hub-storage:/app/storage
+
+  nomad-jobs:
+    image: hashicorp/nomad:2.1.1
+    depends_on:
+      nomad:
+        condition: service_healthy
+    entrypoint: ['/bin/sh', '/jobs/register.sh']
+    environment:
+      NOMAD_HOST: nomad
+      MARIMOHUB_APP_BASE_URL: http://localhost:${MARIMOHUB_RAW_EXEC_HUB_PORT:-3001}
+    volumes:
+      - ./docker/raw-exec:/jobs:ro
 
 volumes:
   hub-storage:

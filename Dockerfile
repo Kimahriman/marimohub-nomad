@@ -29,8 +29,9 @@ COPY --from=hub /usr/local/bin/node /usr/local/bin/node
 COPY --from=hub /app/dist /app/dist
 COPY --from=hub /app/public /app/public
 COPY --from=hub /opt/marimohub/compute.mjs /opt/marimohub/compute.mjs
-COPY docker/raw-exec/ /etc/marimohub/raw-exec/
+COPY docker/raw-exec/nomad.hcl docker/raw-exec/sandbox.py /etc/marimohub/raw-exec/
 USER appuser
-ENTRYPOINT ["/usr/bin/tini", "--", "/bin/sh", "/etc/marimohub/raw-exec/start.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--", "nomad"]
+CMD ["agent", "-dev", "-config=/etc/marimohub/raw-exec/nomad.hcl"]
 
 FROM hub AS runtime

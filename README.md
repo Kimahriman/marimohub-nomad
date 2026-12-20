@@ -24,9 +24,9 @@ the published ports. Both bind to localhost.
 
 The one-shot `storage-init` service sets ownership of the hub's named volume.
 After it succeeds, the main container starts Nomad 2.1.1 as a non-root user.
-Nomad runs the hub as a service job and dispatches notebooks to the `small`,
-`medium`, and `large` batch parent jobs. Every job uses the built-in
-`raw_exec` driver.
+Once the Nomad client is healthy, the one-shot `nomad-jobs` service registers
+the hub and the `small`, `medium`, and `large` notebook parent jobs. Every job
+uses the built-in `raw_exec` driver.
 
 Each notebook launch starts with a fresh directory inside its Nomad allocation.
 The launcher points `/workspace` at that directory and stops the agent and its
@@ -41,7 +41,8 @@ resource isolation. See the [Nomad `raw_exec` documentation](https://developer.h
 
 Run `docker compose down` or the equivalent for your Compose provider to stop
 the stack. The hub storage volume persists, and Nomad starts with fresh state
-each time.
+each time. To restart the stack, bring it down and back up so Compose
+registers the jobs again.
 
 ### Notebook compute profiles
 
