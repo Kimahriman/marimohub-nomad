@@ -71,13 +71,21 @@ against a mock Nomad API and a local TLS-PSK sandbox endpoint.
 
 ## Connect a Node deployment to Nomad
 
-Mount `dist/compute.mjs` into the marimohub server container and configure the
-following environment variables.
+Build the bundle and pack it into an npm-installable tarball.
+
+```sh
+pnpm build
+pnpm pack
+```
+
+Install the tarball in the marimohub server's application directory with
+`npm install /path/to/marimohub-nomad-0.1.0.tgz`. You can also mount
+`dist/compute.mjs` directly into the server container.
 
 | Environment variable | Value |
 | --- | --- |
 | `MARIMOHUB_COMPUTE_BACKEND` | `library` |
-| `MARIMOHUB_COMPUTE_LIBRARY` | Absolute path to the mounted `compute.mjs` |
+| `MARIMOHUB_COMPUTE_LIBRARY` | `marimohub-nomad` for the installed package, or the absolute path to the mounted `compute.mjs` |
 | `MARIMOHUB_NOMAD_ADDR` | Nomad API URL. Defaults to `http://127.0.0.1:4646`. |
 | `MARIMOHUB_NOMAD_NAMESPACE` | Nomad namespace. Defaults to `default`. |
 | `MARIMOHUB_NOMAD_DEFAULT_JOB` | Parent job used when marimohub supplies no profile. Defaults to `standard`. Compose uses `small`. |
