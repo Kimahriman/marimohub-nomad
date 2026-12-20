@@ -78,6 +78,10 @@ pnpm build
 pnpm pack
 ```
 
+GitHub Actions also packs and uploads the tarball after tests pass on a pushed
+version tag. Use a tag matching `package.json`, such as `v0.1.0`, then download
+the `.tgz` from the workflow run's artifacts.
+
 Install the tarball in the marimohub server's application directory with
 `npm install /path/to/marimohub-nomad-0.1.0.tgz`. You can also mount
 `dist/compute.mjs` directly into the server container.
