@@ -1,0 +1,111 @@
+# Nomad compute for marimohub
+
+This Node adapter dispatches a Nomad parameterized batch job for each marimohub
+notebook sandbox. It uses the sandbox image’s authenticated agent for
+commands, processes, environment variables, and binary files. marimohub’s
+built-in proxy forwards kernel HTTP and WebSocket traffic.
+
+## Run locally with Compose
+
+Start the stack from the repository root with a Compose-compatible container
+runtime.
+
+```sh
+docker compose up --build -d
+```
+
+For Podman or Apple Container, use `podman compose up --build -d` or
+`container-compose up --build -d` with your runtime.
+
+Open a notebook in [marimohub](http://localhost:3001) and watch its sandbox
+launch in the [Nomad UI](http://localhost:14646/ui/).
+Set `MARIMOHUB_RAW_EXEC_HUB_PORT` and `MARIMOHUB_RAW_EXEC_NOMAD_PORT` to change
+the published ports. Both bind to localhost.
+
+The one-shot `storage-init` service sets ownership of the hub's named volume.
+After it succeeds, the main container starts Nomad 2.1.1 as a non-root user.
+Nomad runs the hub as a service job and dispatches notebooks to the `small`,
+`medium`, and `large` batch parent jobs. Every job uses the built-in
+`raw_exec` driver.
+
+Each notebook launch starts with a fresh directory inside its Nomad allocation.
+The launcher points `/workspace` at that directory and stops the agent and its
+child processes when the allocation ends. The hub restores saved notebook
+content from its storage volume. The internal agent and kernel use fixed
+ports, so close the active notebook session before opening another.
+
+Use this setup for local development with trusted notebooks. Tasks share the
+container's filesystem, network and user account. Profile CPU and memory
+settings are scheduling reservations and the driver provides no per-task
+resource isolation. See the [Nomad `raw_exec` documentation](https://developer.hashicorp.com/nomad/docs/deploy/task-driver/raw_exec).
+
+Run `docker compose down` or the equivalent for your Compose provider to stop
+the stack. The hub storage volume persists, and Nomad starts with fresh state
+each time.
+
+### Notebook compute profiles
+
+On the project page, open the three-dot menu beside a notebook and choose
+**Change compute…**. **small** is the default and reserves 500 MHz and 1 GiB.
+**medium** reserves 1,000 MHz and 2 GiB. **large** reserves 2,000 MHz and 4 GiB.
+Selecting a profile changes the parent job used for the next session.
+
+## Build the plugin
+
+Use Node.js 24.11 or newer. Install the pnpm version declared in
+`package.json` into your user-local prefix, then build and test the plugin.
+
+```sh
+npm install --global --prefix "$HOME/.local" "$(node -p 'require("./package.json").packageManager')"
+export PATH="$HOME/.local/bin:$PATH"
+pnpm install --frozen-lockfile
+pnpm build
+pnpm test
+```
+
+The pinned marimohub source archive in
+[package.json](package.json) supplies the real compute interfaces and shared
+agent client. TypeScript checks the adapter against that source, and Vite
+bundles it into `dist/compute.mjs`. The integration test exercises the bundle
+against a mock Nomad API and a local TLS-PSK sandbox endpoint.
+
+## Connect a Node deployment to Nomad
+
+Mount `dist/compute.mjs` into the marimohub server container and configure the
+following environment variables.
+
+| Environment variable | Value |
+| --- | --- |
+| `MARIMOHUB_COMPUTE_BACKEND` | `library` |
+| `MARIMOHUB_COMPUTE_LIBRARY` | Absolute path to the mounted `compute.mjs` |
+| `MARIMOHUB_NOMAD_ADDR` | Nomad API URL. Defaults to `http://127.0.0.1:4646`. |
+| `MARIMOHUB_NOMAD_NAMESPACE` | Nomad namespace. Defaults to `default`. |
+| `MARIMOHUB_NOMAD_DEFAULT_JOB` | Parent job used when marimohub supplies no profile. Defaults to `standard`. Compose uses `small`. |
+| `MARIMOHUB_NOMAD_PROFILE_JOBS` | Optional semicolon-separated `profile=job` mappings. Missing entries use the profile name directly. |
+| `MARIMOHUB_NOMAD_TOKEN` | Nomad ACL token when ACLs are enabled. Allow listing and reading jobs, dispatching parents, and deregistering children in the chosen namespace. |
+| `MARIMOHUB_NOMAD_OWNER` | Stable, unique deployment identifier for scoping sandbox discovery and cleanup. |
+| `MARIMOHUB_NOMAD_AGENT_SECRET` | Secret of at least 32 bytes. Use the same secret on every hub replica. |
+| `MARIMOHUB_NOMAD_READY_TIMEOUT_MS` | Scheduling and agent readiness deadline in milliseconds. Defaults to `120000`. |
+| `MARIMOHUB_NOMAD_CLIENT_HOST` | Optional hostname override for all sandbox ports. For multiple clients, omit it so each allocation uses its assigned host IP. |
+| `MARIMOHUB_SANDBOX_EXPOSURE` | `proxy` |
+| `MARIMOHUB_SANDBOX_PROXY_ACK_UNTRUSTED` | `true` to acknowledge marimohub’s same-origin proxy behavior |
+| `MARIMOHUB_AUTH_SESSION_SECRET` | marimohub session and kernel proxy signing secret |
+
+Register each parent as a parameterized `batch` job with a single sandbox
+allocation. The template defines placement, the task driver, and the resource
+requirements. Set `MARIMOHUB_COMPUTE_PROFILES` on the hub to a comma-separated
+list of profile names. By default each name identifies a parent job directly.
+For a different parent ID, set
+`MARIMOHUB_NOMAD_PROFILE_JOBS='io-heavy=notebook-storage;isolated=notebook-isolated'`.
+Use `MARIMOHUB_COMPUTE_APP_PROFILES` to specify profiles for published apps.
+
+Follow the [sandbox jobspec](docker/raw-exec/sandbox.nomad.hcl) for the dispatch
+contract. The parent accepts metadata keys `owner`, `sandbox`, `generation`,
+and `createdAt`, plus a required payload containing the agent credential. The
+launch command reads and removes the payload file before starting the agent.
+Limit access to dispatched job payloads to trusted operators.
+
+The hub reaches the agent through a Nomad service named `marimohub-agent`, or
+through Nomad host ports labeled `agent` and `kernel`. With service discovery,
+the hub uses port 2718 on the same sandbox address for the kernel. Stopping a
+session purges its dispatched child and leaves the parent registered.

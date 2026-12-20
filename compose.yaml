@@ -1,0 +1,30 @@
+name: marimohub-nomad-raw-exec
+
+services:
+  storage-init:
+    image: busybox:1.37.0
+    user: '0:0'
+    # The sandbox image runs appuser as UID and GID 1000.
+    command: ['chown', '1000:1000', '/app/storage']
+    volumes:
+      - hub-storage:/app/storage
+
+  nomad:
+    mem_limit: 6g
+    build:
+      context: .
+      target: raw-exec
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    stop_grace_period: 25s
+    environment:
+      MARIMOHUB_APP_BASE_URL: http://localhost:${MARIMOHUB_RAW_EXEC_HUB_PORT:-3001}
+    ports:
+      - '127.0.0.1:${MARIMOHUB_RAW_EXEC_HUB_PORT:-3001}:3000'
+      - '127.0.0.1:${MARIMOHUB_RAW_EXEC_NOMAD_PORT:-14646}:4646'
+    volumes:
+      - hub-storage:/app/storage
+
+volumes:
+  hub-storage:
