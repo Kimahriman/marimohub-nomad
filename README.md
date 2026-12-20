@@ -56,8 +56,7 @@ Use Node.js 24.11 or newer. Install the pnpm version declared in
 `package.json` into your user-local prefix, then build and test the plugin.
 
 ```sh
-npm install --global --prefix "$HOME/.local" "$(node -p 'require("./package.json").packageManager')"
-export PATH="$HOME/.local/bin:$PATH"
+npm install --global pnpm
 pnpm install --frozen-lockfile
 pnpm build
 pnpm test
