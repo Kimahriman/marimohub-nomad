@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createServer as createSecureServer } from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import plugin from '../dist/compute.mjs';
 
@@ -216,6 +219,70 @@ test('dispatches a mapped parent and uses the template’s allocated host ports'
 
 test('recovers a committed dispatch after a lost response and uses the fallback parent', (t) =>
   exerciseLifecycle(t, { parent: 'site-default', lostResponse: true }));
+
+async function tokenFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'marimohub-nomad-token-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const tokenFile = join(dir, 'nomad_token');
+  const tokens = [];
+  const port = await listen(
+    t,
+    createServer((request, response) => {
+      tokens.push(request.headers['x-nomad-token']);
+      response.end('[]');
+    }),
+  );
+  const provider = (env) =>
+    plugin.create({
+      env: {
+        MARIMOHUB_SANDBOX_EXPOSURE: 'proxy',
+        MARIMOHUB_NOMAD_ADDR: `http://127.0.0.1:${port}`,
+        MARIMOHUB_NOMAD_OWNER: 'test',
+        MARIMOHUB_NOMAD_AGENT_SECRET: 'a-long-test-secret-for-the-sandbox-agent',
+        ...env,
+      },
+    });
+  return { tokenFile, tokens, provider };
+}
+
+test('reads the current token after the token file is replaced', async (t) => {
+  const { tokenFile, tokens, provider } = await tokenFixture(t);
+  const adapter = provider({ MARIMOHUB_NOMAD_TOKEN_FILE: tokenFile });
+  await writeFile(tokenFile, 'first.identity.token\n');
+  await adapter.listActive();
+
+  await writeFile(tokenFile + '.new', 'rotated.identity.token\n');
+  await rename(tokenFile + '.new', tokenFile);
+  await adapter.listActive();
+
+  assert.deepEqual(tokens, ['first.identity.token', 'rotated.identity.token']);
+});
+
+test('prefers the environment token and allows requests without configured credentials', async (t) => {
+  const { tokenFile, tokens, provider } = await tokenFixture(t);
+  await provider({
+    MARIMOHUB_NOMAD_TOKEN: ' environment-token ',
+    MARIMOHUB_NOMAD_TOKEN_FILE: tokenFile,
+  }).listActive();
+  await provider({}).listActive();
+  assert.deepEqual(tokens, ['environment-token', undefined]);
+});
+
+test('fails before making a request when the configured token file has no usable token', async (t) => {
+  const { tokenFile, tokens, provider } = await tokenFixture(t);
+  const adapter = provider({
+    MARIMOHUB_NOMAD_TOKEN: ' ',
+    MARIMOHUB_NOMAD_TOKEN_FILE: tokenFile,
+  });
+  await assert.rejects(adapter.listActive(), /Could not read MARIMOHUB_NOMAD_TOKEN_FILE/);
+  await writeFile(tokenFile, '\n');
+  await assert.rejects(adapter.listActive(), /MARIMOHUB_NOMAD_TOKEN_FILE is empty/);
+  await writeFile(tokenFile, 'invalid\nidentity-token');
+  await assert.rejects(adapter.listActive(), { message: 'Invalid Nomad API token' });
+  await writeFile(tokenFile, 'valid.identity.token\n');
+  await adapter.listActive();
+  assert.deepEqual(tokens, ['valid.identity.token']);
+});
 
 test('rejects malformed and duplicate compute profile mappings', () => {
   for (const profileJobs of ['large', 'large=', 'large=one=two', 'large=one;large=two']) {

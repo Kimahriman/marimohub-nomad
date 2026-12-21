@@ -94,7 +94,8 @@ Install the tarball in the marimohub server's application directory with
 | `MARIMOHUB_NOMAD_NAMESPACE` | Nomad namespace. Defaults to `default`. |
 | `MARIMOHUB_NOMAD_DEFAULT_JOB` | Parent job used when marimohub supplies no profile. Defaults to `standard`. Compose uses `small`. |
 | `MARIMOHUB_NOMAD_PROFILE_JOBS` | Optional semicolon-separated `profile=job` mappings. Missing entries use the profile name directly. |
-| `MARIMOHUB_NOMAD_TOKEN` | Nomad ACL token when ACLs are enabled. Allow listing and reading jobs, dispatching parents, and deregistering children in the chosen namespace. |
+| `MARIMOHUB_NOMAD_TOKEN` | Nomad API token or workload identity JWT. A non-empty value takes precedence over the file. |
+| `MARIMOHUB_NOMAD_TOKEN_FILE` | Path to a token file readable by the hub. The adapter reads it before each Nomad API request when the token environment variable is unset or blank. |
 | `MARIMOHUB_NOMAD_OWNER` | Stable, unique deployment identifier for scoping sandbox discovery and cleanup. |
 | `MARIMOHUB_NOMAD_AGENT_SECRET` | Secret of at least 32 bytes. Use the same secret on every hub replica. |
 | `MARIMOHUB_NOMAD_READY_TIMEOUT_MS` | Scheduling and agent readiness deadline in milliseconds. Defaults to `120000`. |
@@ -102,6 +103,49 @@ Install the tarball in the marimohub server's application directory with
 | `MARIMOHUB_SANDBOX_EXPOSURE` | `proxy` |
 | `MARIMOHUB_SANDBOX_PROXY_ACK_UNTRUSTED` | `true` to acknowledge marimohub’s same-origin proxy behavior |
 | `MARIMOHUB_AUTH_SESSION_SECRET` | marimohub session and kernel proxy signing secret |
+
+### Workload identity ACL policy
+
+On an ACL-enabled Nomad cluster, add the `identity` block to the marimohub task
+and merge the token file path into its existing `env` block. Leave
+`MARIMOHUB_NOMAD_TOKEN` unset so the adapter reads the current token from disk
+before each request. [Nomad workload identity documentation](https://developer.hashicorp.com/nomad/docs/concepts/workload-identity)
+
+```hcl
+identity {
+  file = true
+}
+
+env {
+  MARIMOHUB_NOMAD_TOKEN_FILE = "${NOMAD_SECRETS_DIR}/nomad_token"
+}
+```
+
+Save this policy as `marimohub-compute.hcl`. The namespace in the policy must
+match `MARIMOHUB_NOMAD_NAMESPACE`, which defaults to `default`. These
+capabilities let the adapter find jobs and allocations, dispatch notebook
+jobs, and purge them when sessions end. They apply across the named
+namespace. [Nomad ACL policy capabilities](https://developer.hashicorp.com/nomad/docs/secure/acl/policies)
+
+```hcl
+namespace "default" {
+  capabilities = ["list-jobs", "read-job", "dispatch-job", "purge-job"]
+}
+```
+
+With a management ACL token, attach the policy to the hub task's workload
+identity. The example uses the job ID, group, and task names from the
+[hub jobspec](docker/raw-exec/hub.nomad.hcl). Set `-namespace` to the namespace
+where the **hub** runs, which can differ from the notebook namespace in the
+policy. [Nomad ACL policy apply reference](https://developer.hashicorp.com/nomad/commands/acl/policy/apply)
+
+```sh
+nomad acl policy apply \
+  -namespace default -job marimohub -group hub -task hub \
+  marimohub-compute marimohub-compute.hcl
+```
+
+### Sandbox jobs
 
 Register each parent as a parameterized `batch` job with a single sandbox
 allocation. The template defines placement, the task driver, and the resource

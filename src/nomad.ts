@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AdapterFactoryContext } from '@marimo-hub/core/ports/externalAdapter';
 import type { CreateSandboxOptions } from '@marimo-hub/core/ports/sandbox';
@@ -103,6 +104,7 @@ export class Nomad {
   private readonly secret: string;
   private readonly readyTimeout: number;
   private readonly apiToken?: string;
+  private readonly apiTokenFile?: string;
   private readonly clientHost?: string;
 
   constructor(private readonly context: AdapterFactoryContext) {
@@ -142,7 +144,8 @@ export class Nomad {
         'MARIMOHUB_NOMAD_READY_TIMEOUT_MS must be a positive integer no greater than 2147483647',
       );
     }
-    this.apiToken = env.MARIMOHUB_NOMAD_TOKEN?.trim();
+    this.apiToken = env.MARIMOHUB_NOMAD_TOKEN?.trim() || undefined;
+    this.apiTokenFile = env.MARIMOHUB_NOMAD_TOKEN_FILE?.trim() || undefined;
     this.clientHost = env.MARIMOHUB_NOMAD_CLIENT_HOST?.trim() || undefined;
     if (this.clientHost && !/^[\w.-]+$/.test(this.clientHost)) {
       throw new Error('MARIMOHUB_NOMAD_CLIENT_HOST must be a hostname or IPv4 address');
@@ -157,6 +160,20 @@ export class Nomad {
     return `/job/${encodeURIComponent(id)}`;
   }
 
+  private async readApiToken(signal: AbortSignal): Promise<string | undefined> {
+    if (this.apiToken || !this.apiTokenFile) return this.apiToken;
+
+    let token: string;
+    try {
+      token = (await readFile(this.apiTokenFile, { encoding: 'utf8', signal })).trim();
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new Error('Could not read MARIMOHUB_NOMAD_TOKEN_FILE', { cause: error });
+    }
+    if (!token) throw new Error('MARIMOHUB_NOMAD_TOKEN_FILE is empty');
+    return token;
+  }
+
   private async request<T>(
     path: string,
     options: {
@@ -169,17 +186,22 @@ export class Nomad {
     const url = new URL(this.address);
     url.pathname = url.pathname.replace(/\/$/, '') + '/v1' + path;
     url.search = new URLSearchParams({ namespace: this.namespace, ...options.query }).toString();
+    const timeout = AbortSignal.timeout(10_000);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const token = await this.readApiToken(signal);
     const headers = new Headers();
-    if (this.apiToken) headers.set('X-Nomad-Token', this.apiToken);
+    if (token) {
+      if (!/^[!-~]+$/.test(token)) throw new Error('Invalid Nomad API token');
+      headers.set('X-Nomad-Token', token);
+    }
     if (options.body !== undefined) headers.set('content-type', 'application/json');
     const method = options.method ?? 'GET';
-    const timeout = AbortSignal.timeout(10_000);
     const response = await fetch(url, {
       method,
       headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
       redirect: 'error',
-      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+      signal,
     });
     if (!response.ok) {
       await response.body?.cancel();
