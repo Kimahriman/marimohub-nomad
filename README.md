@@ -79,11 +79,11 @@ pnpm pack
 ```
 
 GitHub Actions also packs and uploads the tarball after tests pass on a pushed
-version tag. Use a tag matching `package.json`, such as `v0.1.0`, then download
+version tag. Use a tag matching `package.json`, such as `v0.3.0`, then download
 the `.tgz` from the workflow run's artifacts.
 
 Install the tarball in the marimohub server's application directory with
-`npm install /path/to/marimohub-nomad-0.1.0.tgz`. You can also mount
+`npm install /path/to/marimohub-nomad-0.3.0.tgz`. You can also mount
 `dist/compute.mjs` directly into the server container.
 
 | Environment variable | Value |
@@ -96,9 +96,11 @@ Install the tarball in the marimohub server's application directory with
 | `MARIMOHUB_NOMAD_PROFILE_JOBS` | Optional semicolon-separated `profile=job` mappings. Missing entries use the profile name directly. |
 | `MARIMOHUB_NOMAD_TOKEN` | Nomad API token or workload identity JWT. A non-empty value takes precedence over the file. |
 | `MARIMOHUB_NOMAD_TOKEN_FILE` | Path to a token file readable by the hub. The adapter reads it before each Nomad API request when the token environment variable is unset or blank. |
-| `MARIMOHUB_NOMAD_OWNER` | Stable, unique deployment identifier for scoping sandbox discovery and cleanup. |
+| `MARIMOHUB_NOMAD_OWNER` | Stable, unique deployment identifier for scoping sandbox discovery and cleanup. Use 1–32 ASCII letters, digits, dots, underscores, or hyphens, starting with a letter or digit. |
 | `MARIMOHUB_NOMAD_AGENT_SECRET` | Secret of at least 32 bytes. Use the same secret on every hub replica. |
 | `MARIMOHUB_NOMAD_READY_TIMEOUT_MS` | Scheduling and agent readiness deadline in milliseconds. Defaults to `120000`. |
+| `MARIMOHUB_NOMAD_PURGE` | Set to `true` to purge stopped sandbox jobs immediately. Defaults to `false`, which lets Nomad garbage-collect them. |
+| `MARIMOHUB_NOMAD_USER_ID_META` | Set to `true` to include the session owner's marimohub user ID in the dispatch ID prefix and in optional `userId` job metadata. Defaults to `false`. |
 | `MARIMOHUB_NOMAD_CLIENT_HOST` | Optional hostname override for all sandbox ports. For multiple clients, omit it so each allocation uses its assigned host IP. |
 | `MARIMOHUB_SANDBOX_EXPOSURE` | `proxy` |
 | `MARIMOHUB_SANDBOX_PROXY_ACK_UNTRUSTED` | `true` to acknowledge marimohub’s same-origin proxy behavior |
@@ -124,7 +126,8 @@ env {
 Save this policy as `marimohub-compute.hcl`. The namespace in the policy must
 match `MARIMOHUB_NOMAD_NAMESPACE`, which defaults to `default`. These
 capabilities let the adapter find jobs and allocations, dispatch notebook
-jobs, and purge them when sessions end. They apply across the named
+jobs, and stop them when sessions end. The `purge-job` capability also permits
+immediate purging when enabled. These capabilities apply across the named
 namespace. [Nomad ACL policy capabilities](https://developer.hashicorp.com/nomad/docs/secure/acl/policies)
 
 ```hcl
@@ -160,8 +163,19 @@ contract. The parent accepts metadata keys `owner`, `sandbox`, `generation`,
 and `createdAt`, plus a required payload containing the agent credential. The
 launch command reads and removes the payload file before starting the agent.
 Limit access to dispatched job payloads to trusted operators.
+The adapter sends `mh-<owner>-<sandbox-id>` as the dispatch ID prefix.
+
+To enable `userId` metadata, add `userId` to `meta_optional` in each parent
+job's `parameterized` block and register the updated parents before setting
+`MARIMOHUB_NOMAD_USER_ID_META=true` on the hub. For OIDC users, the marimohub
+user ID is the `sub` claim. Dispatches without a user ID omit the metadata key.
+With a user ID, the prefix becomes `mh-<owner>-<user-id>-<sandbox-id>`.
+User IDs that start with an ASCII letter or digit and contain only ASCII
+letters, digits, dots, underscores, or hyphens appear directly in the prefix.
+Other user IDs appear as base64url with a leading underscore. The `userId`
+metadata always contains the original value when present.
 
 The hub reaches the agent through a Nomad service named `marimohub-agent`, or
 through Nomad host ports labeled `agent` and `kernel`. With service discovery,
 the hub uses port 2718 on the same sandbox address for the kernel. Stopping a
-session purges its dispatched child and leaves the parent registered.
+session stops its dispatched child and leaves the parent registered.

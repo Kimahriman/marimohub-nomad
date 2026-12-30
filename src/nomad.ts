@@ -10,10 +10,12 @@ import { deriveAgentToken, validateAgentSecret } from '@marimo-hub/compute-commo
 export const KERNEL_PORT = 2718;
 const AGENT_SERVICE = 'marimohub-agent';
 const PARENT_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
+const OWNER_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}$/;
 
 interface Job {
   ID: string;
   ParentID?: string;
+  CreateIndex: number;
   Meta?: Record<string, string>;
   Stop?: boolean;
   Status?: string;
@@ -100,9 +102,10 @@ export class Nomad {
   private readonly profileJobs: ReadonlyMap<string, string>;
   private readonly defaultJob: string;
   private readonly owner: string;
-  private readonly prefix: string;
   private readonly secret: string;
   private readonly readyTimeout: number;
+  private readonly purge: boolean;
+  private readonly userIdMeta: boolean;
   private readonly apiToken?: string;
   private readonly apiTokenFile?: string;
   private readonly clientHost?: string;
@@ -130,8 +133,11 @@ export class Nomad {
     if (!PARENT_ID.test(this.defaultJob)) throw new Error('Invalid MARIMOHUB_NOMAD_DEFAULT_JOB');
     this.profileJobs = parseProfileJobs(env.MARIMOHUB_NOMAD_PROFILE_JOBS);
     this.owner = env.MARIMOHUB_NOMAD_OWNER?.trim() ?? '';
-    if (!this.owner) throw new Error('MARIMOHUB_NOMAD_OWNER must identify this deployment');
-    this.prefix = `mh-${hash(this.owner).slice(0, 16)}-`;
+    if (!OWNER_ID.test(this.owner)) {
+      throw new Error(
+        'MARIMOHUB_NOMAD_OWNER must be 1–32 characters, start with an ASCII letter or digit, and contain only ASCII letters, digits, dots, underscores, or hyphens',
+      );
+    }
     this.secret = env.MARIMOHUB_NOMAD_AGENT_SECRET ?? '';
     validateAgentSecret(this.secret, 'MARIMOHUB_NOMAD_AGENT_SECRET');
     this.readyTimeout = Number(env.MARIMOHUB_NOMAD_READY_TIMEOUT_MS ?? 120_000);
@@ -144,6 +150,8 @@ export class Nomad {
         'MARIMOHUB_NOMAD_READY_TIMEOUT_MS must be a positive integer no greater than 2147483647',
       );
     }
+    this.purge = env.MARIMOHUB_NOMAD_PURGE?.trim().toLowerCase() === 'true';
+    this.userIdMeta = env.MARIMOHUB_NOMAD_USER_ID_META?.trim().toLowerCase() === 'true';
     this.apiToken = env.MARIMOHUB_NOMAD_TOKEN?.trim() || undefined;
     this.apiTokenFile = env.MARIMOHUB_NOMAD_TOKEN_FILE?.trim() || undefined;
     this.clientHost = env.MARIMOHUB_NOMAD_CLIENT_HOST?.trim() || undefined;
@@ -152,8 +160,11 @@ export class Nomad {
     }
   }
 
-  private id(sandbox: string) {
-    return this.prefix + hash(sandbox).slice(0, 32);
+  private id(sandbox: string, userId?: string) {
+    if (!userId) return `mh-${this.owner}-${sandbox}`;
+    // Reserve the leading underscore for encoded IDs so they cannot match literal IDs.
+    const user = PARENT_ID.test(userId) ? userId : `_${Buffer.from(userId).toString('base64url')}`;
+    return `mh-${this.owner}-${user}-${sandbox}`;
   }
 
   private jobPath(id: string) {
@@ -211,12 +222,14 @@ export class Nomad {
   }
 
   private owns(job: Job, sandbox: string): boolean {
+    if (job.Meta?.owner !== this.owner || job.Meta.sandbox !== sandbox) return false;
     const id = this.id(sandbox);
+    if (job.ID === id) return true;
+    if (!job.ParentID) return false;
+    const dispatch = `${job.ParentID}/dispatch-`;
     return (
-      job.Meta?.owner === this.owner &&
-      job.Meta.sandbox === sandbox &&
-      (job.ID === id ||
-        Boolean(job.ParentID && job.ID.startsWith(`${job.ParentID}/dispatch-${id}-`)))
+      job.ID.startsWith(`${dispatch}${id}-`) ||
+      job.ID.startsWith(`${dispatch}${this.id(sandbox, job.Meta.userId)}-`)
     );
   }
 
@@ -229,7 +242,10 @@ export class Nomad {
     if (reference && !allocation) return;
     const matches = (await this.jobs(signal)).filter((job) => this.owns(job, sandbox));
     if (allocation) return matches.find((job) => job.ID === allocation.JobID);
-    return matches.find((job) => !job.Stop && job.Status !== 'dead') ?? matches[0];
+    return (
+      matches.find((job) => !job.Stop && job.Status !== 'dead') ??
+      matches.sort((a, b) => b.CreateIndex - a.CreateIndex)[0]
+    );
   }
 
   private async getAllocation(id: string, signal?: AbortSignal): Promise<Allocation | undefined> {
@@ -250,21 +266,32 @@ export class Nomad {
   private async dispatch(
     sandbox: string,
     generation: string,
-    profile: string | undefined,
+    options: CreateSandboxOptions,
     signal: AbortSignal,
+    previousJob?: Job,
   ): Promise<Job> {
+    const profile = options.computeProfile;
     const parent = profile ? (this.profileJobs.get(profile) ?? profile) : this.defaultJob;
     if (!PARENT_ID.test(parent)) throw new Error('Invalid Nomad parent job name');
     const id = this.id(sandbox);
+    const userId = this.userIdMeta ? options.owner?.userId : undefined;
+    // Nomad retains the previous dispatch token until the stopped job is collected.
+    const idempotencyToken = previousJob ? `${id}-${hash(previousJob.ID)}` : id;
     const { DispatchedJobID } = await this.request<{ DispatchedJobID: string }>(
       `${this.jobPath(parent)}/dispatch`,
       {
         method: 'POST',
-        query: { idempotency_token: id },
         signal,
         body: {
-          IdPrefixTemplate: id,
-          Meta: { owner: this.owner, sandbox, generation, createdAt: new Date().toISOString() },
+          IdPrefixTemplate: this.id(sandbox, userId),
+          IdempotencyToken: idempotencyToken,
+          Meta: {
+            owner: this.owner,
+            sandbox,
+            generation,
+            createdAt: new Date().toISOString(),
+            ...(userId ? { userId } : {}),
+          },
           Payload: Buffer.from(this.token(sandbox, generation)).toString('base64'),
         },
       },
@@ -337,18 +364,19 @@ export class Nomad {
     let job = await this.findJob(sandbox, reference, signal);
     let generation: string | undefined;
     try {
-      if (!job && create && !reference) {
+      if ((!job || job.Stop) && create && !reference) {
+        const previousJob = job;
         options.onProgress?.({
           phase: 'allocating',
           detail: 'Waiting for Nomad to schedule the sandbox',
         });
         generation = randomUUID();
         try {
-          job = await this.dispatch(sandbox, generation, options.computeProfile, signal);
+          job = await this.dispatch(sandbox, generation, options, signal, previousJob);
         } catch (error) {
           // A dispatch may commit even when its HTTP response is lost.
           job = await this.findJob(sandbox, undefined, signal);
-          if (!job) throw error;
+          if (!job || job.ID === previousJob?.ID) throw error;
         }
         if (options.reuse === false && job.Meta?.generation !== generation) {
           throw new Error('A Nomad job already exists for this sandbox');
@@ -426,7 +454,9 @@ export class Nomad {
 
   async destroy(sandbox: string, reference?: string, generation?: string): Promise<void> {
     const job = await this.findJob(sandbox, reference);
-    if (!job || (generation && job.Meta?.generation !== generation)) return;
+    if (!job || (job.Stop && !this.purge) || (generation && job.Meta?.generation !== generation)) {
+      return;
+    }
     if (reference) {
       const allocations = await this.request<Allocation[]>(
         `${this.jobPath(job.ID)}/allocations`,
@@ -446,7 +476,10 @@ export class Nomad {
         return;
     }
     try {
-      await this.request(this.jobPath(job.ID), { method: 'DELETE', query: { purge: 'true' } });
+      await this.request(this.jobPath(job.ID), {
+        method: 'DELETE',
+        query: { purge: String(this.purge) },
+      });
     } catch (error) {
       if (!isMissing(error)) throw error;
     }

@@ -20,11 +20,24 @@ async function listen(t, server) {
 
 async function exerciseLifecycle(
   t,
-  { profile, parent, profileJobs, privateNetwork, lostResponse },
+  {
+    profile,
+    parent,
+    profileJobs,
+    privateNetwork,
+    lostResponse,
+    purge,
+    userIdMeta,
+    userId = 'oidc-subject',
+    userIdInPrefix = userId,
+  },
 ) {
   let job;
+  const stoppedJobs = [];
+  const dispatchTokens = new Set();
   let allocationId = 'allocation-1';
   let dispatches = 0;
+  let deletions = 0;
   let expectedToken;
   const agentPort = await listen(
     t,
@@ -75,14 +88,31 @@ async function exerciseLifecycle(
         for await (const chunk of request) body += chunk;
         const dispatch = JSON.parse(body);
         assert.equal(path, `/v1/job/${parent}/dispatch`);
-        assert.equal(url.searchParams.get('idempotency_token'), dispatch.IdPrefixTemplate);
-        assert.deepEqual(Object.keys(dispatch).sort(), ['IdPrefixTemplate', 'Meta', 'Payload']);
+        const includeUserId = userIdMeta === 'true' && dispatches === 0;
+        assert.equal(
+          dispatch.IdPrefixTemplate,
+          includeUserId ? `mh-test-${userIdInPrefix}-sandbox-1` : 'mh-test-sandbox-1',
+        );
+        const dispatchToken = dispatch.IdempotencyToken;
+        if (!stoppedJobs.length) assert.equal(dispatchToken, 'mh-test-sandbox-1');
+        assert.ok(dispatchToken);
+        assert.ok(!dispatchTokens.has(dispatchToken));
+        dispatchTokens.add(dispatchToken);
+        assert.deepEqual(Object.keys(dispatch).sort(), [
+          'IdPrefixTemplate',
+          'IdempotencyToken',
+          'Meta',
+          'Payload',
+        ]);
         assert.equal(dispatch.Meta.sandbox, 'sandbox-1');
+        if (includeUserId) assert.equal(dispatch.Meta.userId, userId);
+        else assert.ok(!Object.hasOwn(dispatch.Meta, 'userId'));
         expectedToken = Buffer.from(dispatch.Payload, 'base64').toString();
         assert.match(expectedToken, /^[0-9a-f]{64}$/);
         job = {
-          ID: `${parent}/dispatch-${dispatch.IdPrefixTemplate}-1234-test`,
+          ID: `${parent}/dispatch-${dispatch.IdPrefixTemplate}-1234-${dispatches}`,
           ParentID: parent,
+          CreateIndex: dispatches + 1,
           Meta: dispatch.Meta,
         };
         dispatches++;
@@ -90,7 +120,7 @@ async function exerciseLifecycle(
         else send({ DispatchedJobID: job.ID });
       } else if (path === '/v1/jobs') {
         assert.equal(url.searchParams.get('meta'), 'true');
-        send(job ? [job, { ...job, ID: 'unrelated-job' }] : []);
+        send(job ? [...stoppedJobs, job, { ...job, ID: 'unrelated-job' }] : stoppedJobs);
       } else if (!job) {
         response.writeHead(404).end();
       } else if (path === `/v1/job/${job.ID}/allocations`) {
@@ -145,7 +175,9 @@ async function exerciseLifecycle(
           DesiredStatus: 'stop',
         });
       } else if (path === `/v1/job/${job.ID}` && request.method === 'DELETE') {
-        assert.equal(url.searchParams.get('purge'), 'true');
+        assert.equal(url.searchParams.get('purge'), purge ?? 'false');
+        deletions++;
+        if (purge !== 'true') stoppedJobs.push({ ...job, Stop: true, Status: 'dead' });
         job = undefined;
         send({});
       } else if (path === `/v1/job/${job.ID}`) {
@@ -164,6 +196,8 @@ async function exerciseLifecycle(
       MARIMOHUB_NOMAD_OWNER: 'test',
       MARIMOHUB_NOMAD_DEFAULT_JOB: 'site-default',
       MARIMOHUB_NOMAD_PROFILE_JOBS: profileJobs,
+      MARIMOHUB_NOMAD_PURGE: purge,
+      MARIMOHUB_NOMAD_USER_ID_META: userIdMeta,
       MARIMOHUB_NOMAD_TOKEN: 'nomad-api-token',
       MARIMOHUB_NOMAD_AGENT_SECRET: 'a-long-test-secret-for-the-sandbox-agent',
     },
@@ -173,6 +207,7 @@ async function exerciseLifecycle(
   const sandbox = provider.create('sandbox-1', {
     reuse: false,
     computeProfile: profile,
+    owner: { projectId: 'test-project', userId },
   });
   assert.equal(dispatches, 0);
   await Promise.all([sandbox.ready(), sandbox.ready()]);
@@ -204,7 +239,22 @@ async function exerciseLifecycle(
   await anotherProvider.create('sandbox-1').destroy();
   assert.equal(job, undefined);
   assert.equal(dispatches, 1);
+  assert.equal(deletions, 1);
+  assert.deepEqual(await anotherProvider.listActive(), []);
   await assert.rejects(attached.exec('echo after teardown'), { code: 'NOT_FOUND' });
+  if (purge !== 'true') {
+    assert.equal(stoppedJobs.length, 1);
+    allocationId = 'allocation-3';
+    const replacement = anotherProvider.create('sandbox-1', {
+      reuse: false,
+      computeProfile: profile,
+    });
+    await replacement.ready();
+    assert.equal(dispatches, 2);
+    assert.equal(replacement.reconnectReference, 'allocation-3');
+    await replacement.destroy();
+    assert.equal(stoppedJobs.length, 2);
+  }
 }
 
 test('dispatches the named profile and uses its registered private endpoint', (t) =>
@@ -215,10 +265,19 @@ test('dispatches a mapped parent and uses the template’s allocated host ports'
     profile: 'large',
     parent: 'team-analytics',
     profileJobs: 'small=site-default; large = team-analytics',
+    purge: 'true',
+    userIdMeta: 'true',
   }));
 
 test('recovers a committed dispatch after a lost response and uses the fallback parent', (t) =>
-  exerciseLifecycle(t, { parent: 'site-default', lostResponse: true }));
+  exerciseLifecycle(t, {
+    parent: 'site-default',
+    lostResponse: true,
+    purge: 'false',
+    userIdMeta: 'true',
+    userId: 'tenant/user',
+    userIdInPrefix: '_dGVuYW50L3VzZXI',
+  }));
 
 async function tokenFixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'marimohub-nomad-token-'));
@@ -298,5 +357,20 @@ test('rejects malformed and duplicate compute profile mappings', () => {
         }),
       /MARIMOHUB_NOMAD_PROFILE_JOBS/,
     );
+  }
+});
+
+test('validates the deployment owner used in dispatch IDs', () => {
+  const provider = (owner) =>
+    plugin.create({
+      env: {
+        MARIMOHUB_SANDBOX_EXPOSURE: 'proxy',
+        MARIMOHUB_NOMAD_OWNER: owner,
+        MARIMOHUB_NOMAD_AGENT_SECRET: 'a-long-test-secret-for-the-sandbox-agent',
+      },
+    });
+  assert.doesNotThrow(() => provider('a'.repeat(32)));
+  for (const owner of ['', 'a'.repeat(33), 'team/name', 'team name', '-team']) {
+    assert.throws(() => provider(owner), /MARIMOHUB_NOMAD_OWNER/);
   }
 });

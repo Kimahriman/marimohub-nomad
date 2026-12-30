@@ -19,6 +19,7 @@ job "marimohub-sandbox" {
   parameterized {
     payload       = "required"
     meta_required = ["owner", "sandbox", "generation", "createdAt"]
+    meta_optional = ["userId"]
   }
 
   group "sandbox" {
