@@ -18,6 +18,20 @@ async function listen(t, server) {
   return server.address().port;
 }
 
+async function listenNomad(t, server, socketScheme) {
+  if (!socketScheme) return `http://127.0.0.1:${await listen(t, server)}`;
+  const dir = await mkdtemp(join(tmpdir(), 'mh-nomad-'));
+  const socket = join(dir, 'api socket.sock');
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  return socketScheme + socket.replace(' ', '%20');
+}
+
 async function exerciseLifecycle(
   t,
   {
@@ -28,6 +42,7 @@ async function exerciseLifecycle(
     lostResponse,
     purge,
     userIdMeta,
+    socketScheme,
     userId = 'oidc-subject',
     userIdInPrefix = userId,
   },
@@ -72,7 +87,7 @@ async function exerciseLifecycle(
     ClientStatus: 'running',
     DesiredStatus: 'run',
   });
-  const nomadPort = await listen(
+  const nomadAddress = await listenNomad(
     t,
     createServer(async (request, response) => {
       const url = new URL(request.url, 'http://nomad');
@@ -186,12 +201,13 @@ async function exerciseLifecycle(
         response.writeHead(404).end();
       }
     }),
+    socketScheme,
   );
 
   const context = {
     env: {
       MARIMOHUB_SANDBOX_EXPOSURE: 'proxy',
-      MARIMOHUB_NOMAD_ADDR: `http://127.0.0.1:${nomadPort}`,
+      MARIMOHUB_NOMAD_ADDR: nomadAddress,
       MARIMOHUB_NOMAD_NAMESPACE: 'notebooks',
       MARIMOHUB_NOMAD_OWNER: 'test',
       MARIMOHUB_NOMAD_DEFAULT_JOB: 'site-default',
@@ -204,6 +220,7 @@ async function exerciseLifecycle(
     errors: { notFound: (message) => Object.assign(new Error(message), { code: 'NOT_FOUND' }) },
   };
   const provider = plugin.create(context);
+  t.after(() => provider[Symbol.asyncDispose]());
   const sandbox = provider.create('sandbox-1', {
     reuse: false,
     computeProfile: profile,
@@ -222,6 +239,7 @@ async function exerciseLifecycle(
 
   const reconnectReference = sandbox.reconnectReference;
   const anotherProvider = plugin.create(context);
+  t.after(() => anotherProvider[Symbol.asyncDispose]());
   const attached = anotherProvider.connectExisting('sandbox-1', { reconnectReference });
   assert.deepEqual(await attached.exec('echo reconnect'), {
     success: true,
@@ -279,28 +297,43 @@ test('recovers a committed dispatch after a lost response and uses the fallback 
     userIdInPrefix: '_dGVuYW50L3VzZXI',
   }));
 
-async function tokenFixture(t) {
+test(
+  'dispatches, connects, lists and stops jobs via the Task API Unix socket',
+  { skip: process.platform === 'win32' },
+  (t) => exerciseLifecycle(t, {
+    profile: 'large',
+    parent: 'large',
+    socketScheme: 'unix://',
+  }),
+);
+
+async function tokenFixture(t, socketScheme) {
   const dir = await mkdtemp(join(tmpdir(), 'marimohub-nomad-token-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const tokenFile = join(dir, 'nomad_token');
   const tokens = [];
-  const port = await listen(
+  const address = await listenNomad(
     t,
     createServer((request, response) => {
+      assert.equal(request.url, '/v1/jobs?namespace=default&meta=true');
       tokens.push(request.headers['x-nomad-token']);
       response.end('[]');
     }),
+    socketScheme,
   );
-  const provider = (env) =>
-    plugin.create({
+  const provider = (env) => {
+    const adapter = plugin.create({
       env: {
         MARIMOHUB_SANDBOX_EXPOSURE: 'proxy',
-        MARIMOHUB_NOMAD_ADDR: `http://127.0.0.1:${port}`,
+        MARIMOHUB_NOMAD_ADDR: address,
         MARIMOHUB_NOMAD_OWNER: 'test',
         MARIMOHUB_NOMAD_AGENT_SECRET: 'a-long-test-secret-for-the-sandbox-agent',
         ...env,
       },
     });
+    t.after(() => adapter[Symbol.asyncDispose]());
+    return adapter;
+  };
   return { tokenFile, tokens, provider };
 }
 
@@ -315,6 +348,51 @@ test('reads the current token after the token file is replaced', async (t) => {
   await adapter.listActive();
 
   assert.deepEqual(tokens, ['first.identity.token', 'rotated.identity.token']);
+});
+
+test(
+  'reads rotated tokens via the Unix socket and closes its dispatcher',
+  { skip: process.platform === 'win32' },
+  async (t) => {
+    const { tokenFile, tokens, provider } = await tokenFixture(t, 'unix:');
+    const adapter = provider({ MARIMOHUB_NOMAD_TOKEN_FILE: tokenFile });
+    await writeFile(tokenFile, 'first.identity.token\n');
+    await adapter.listActive();
+    await writeFile(tokenFile + '.new', 'rotated.identity.token\n');
+    await rename(tokenFile + '.new', tokenFile);
+    await adapter.listActive();
+    await adapter[Symbol.asyncDispose]();
+    await assert.rejects(adapter.listActive());
+    assert.deepEqual(tokens, ['first.identity.token', 'rotated.identity.token']);
+  },
+);
+
+test('rejects unsupported or malformed Nomad addresses', () => {
+  for (const address of [
+    'ftp://localhost',
+    'http://user:pass@localhost',
+    'http://localhost?foo=bar',
+    'https://localhost#fragment',
+    'unix:relative.sock',
+    'unix://localhost/api.sock',
+    'unix:///',
+    'unix:/tmp/api.sock?foo=bar',
+    'unix:/tmp/api.sock#fragment',
+    'unix:/tmp/api%00.sock',
+    'unix:/tmp/api%not-encoded.sock',
+  ]) {
+    assert.throws(
+      () => plugin.create({
+        env: {
+          MARIMOHUB_SANDBOX_EXPOSURE: 'proxy',
+          MARIMOHUB_NOMAD_ADDR: address,
+          MARIMOHUB_NOMAD_OWNER: 'test',
+          MARIMOHUB_NOMAD_AGENT_SECRET: 'a-long-test-secret-for-the-sandbox-agent',
+        },
+      }),
+      /MARIMOHUB_NOMAD_ADDR/,
+    );
+  }
 });
 
 test('prefers the environment token and allows requests without configured credentials', async (t) => {
