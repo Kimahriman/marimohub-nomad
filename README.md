@@ -90,7 +90,7 @@ Install the tarball in the marimohub server's application directory with
 | --- | --- |
 | `MARIMOHUB_COMPUTE_BACKEND` | `library` |
 | `MARIMOHUB_COMPUTE_LIBRARY` | `marimohub-nomad` for the installed package, or the absolute path to the mounted `compute.mjs` |
-| `MARIMOHUB_NOMAD_ADDR` | Nomad API URL. Defaults to `http://127.0.0.1:4646`. |
+| `MARIMOHUB_NOMAD_ADDR` | Nomad API HTTP(S) URL or Unix socket URL (`unix:/path/to/api.sock` or `unix:///path/to/api.sock`). Defaults to `http://127.0.0.1:4646`. |
 | `MARIMOHUB_NOMAD_NAMESPACE` | Nomad namespace. Defaults to `default`. |
 | `MARIMOHUB_NOMAD_DEFAULT_JOB` | Parent job used when marimohub supplies no profile. Defaults to `standard`. Compose uses `small`. |
 | `MARIMOHUB_NOMAD_PROFILE_JOBS` | Optional semicolon-separated `profile=job` mappings. Missing entries use the profile name directly. |
@@ -122,6 +122,22 @@ env {
   MARIMOHUB_NOMAD_TOKEN_FILE = "${NOMAD_SECRETS_DIR}/nomad_token"
 }
 ```
+
+When the Hub itself runs as a Nomad task, you can use its local
+[Task API](https://developer.hashicorp.com/nomad/api-docs/task-api) Unix socket
+instead of reaching the agent over TCP. Add this to the Hub's environment:
+
+```hcl
+env {
+  MARIMOHUB_NOMAD_ADDR = "${NOMAD_UNIX_ADDR}"
+}
+```
+
+On Nomad versions that do not set `NOMAD_UNIX_ADDR`, use
+`unix:${NOMAD_SECRETS_DIR}/api.sock` instead. Keep the workload identity and token
+file configuration above: the Task API requires authentication even when
+cluster ACLs are disabled. Socket access only replaces the Nomad API transport;
+the Hub still needs network access to each sandbox's agent and kernel.
 
 Save this policy as `marimohub-compute.hcl`. The namespace in the policy must
 match `MARIMOHUB_NOMAD_NAMESPACE`, which defaults to `default`. These

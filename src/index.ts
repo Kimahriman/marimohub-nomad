@@ -22,6 +22,9 @@ export default {
           createdAt,
         }));
       },
+      async [Symbol.asyncDispose]() {
+        await nomad.close();
+      },
       async proxy() {
         // The Node server handles signed HTTP and WebSocket proxy routes.
         return null;

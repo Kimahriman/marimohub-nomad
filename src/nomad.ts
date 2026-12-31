@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Agent } from 'undici';
 import type { AdapterFactoryContext } from '@marimo-hub/core/ports/externalAdapter';
 import type { CreateSandboxOptions } from '@marimo-hub/core/ports/sandbox';
 import { AGENT_PROTOCOL_VERSION } from '@marimo-hub/compute-commons';
@@ -98,6 +99,8 @@ function running(allocation: Allocation): boolean {
 
 export class Nomad {
   private readonly address: URL;
+  private readonly dispatcher?: Agent;
+  private closing?: Promise<void>;
   private readonly namespace: string;
   private readonly profileJobs: ReadonlyMap<string, string>;
   private readonly defaultJob: string;
@@ -115,17 +118,32 @@ export class Nomad {
     if (env.MARIMOHUB_SANDBOX_EXPOSURE?.trim().toLowerCase() !== 'proxy') {
       throw new Error('Nomad compute requires MARIMOHUB_SANDBOX_EXPOSURE=proxy');
     }
-    this.address = new URL(env.MARIMOHUB_NOMAD_ADDR ?? 'http://127.0.0.1:4646');
-    if (
-      !['http:', 'https:'].includes(this.address.protocol) ||
-      this.address.username ||
-      this.address.password ||
-      this.address.search ||
-      this.address.hash
-    ) {
-      throw new Error(
-        'MARIMOHUB_NOMAD_ADDR must be an HTTP(S) URL without credentials, a query, or a fragment',
-      );
+    const address = new URL(env.MARIMOHUB_NOMAD_ADDR ?? 'http://127.0.0.1:4646');
+    if (address.username || address.password || address.search || address.hash) {
+      throw new Error('MARIMOHUB_NOMAD_ADDR must not contain credentials, a query, or a fragment');
+    }
+    if (address.protocol === 'unix:') {
+      let socketPath: string;
+      try {
+        socketPath = decodeURIComponent(address.pathname);
+      } catch (error) {
+        throw new Error('MARIMOHUB_NOMAD_ADDR contains an invalid Unix socket path', { cause: error });
+      }
+      if (
+        address.host ||
+        !socketPath.startsWith('/') ||
+        socketPath === '/' ||
+        socketPath.includes('\0')
+      ) {
+        throw new Error('MARIMOHUB_NOMAD_ADDR must specify an absolute Unix socket path');
+      }
+      // Keep the request URL HTTP; the dispatcher connects to the Unix socket instead of TCP.
+      this.address = new URL('http://localhost');
+      this.dispatcher = new Agent({ connect: { socketPath } });
+    } else if (address.protocol === 'http:' || address.protocol === 'https:') {
+      this.address = address;
+    } else {
+      throw new Error('MARIMOHUB_NOMAD_ADDR must be an HTTP(S) or Unix socket URL');
     }
     this.namespace = env.MARIMOHUB_NOMAD_NAMESPACE?.trim() || 'default';
     if (this.namespace === '*') throw new Error('Nomad compute requires a single namespace');
@@ -158,6 +176,10 @@ export class Nomad {
     if (this.clientHost && !/^[\w.-]+$/.test(this.clientHost)) {
       throw new Error('MARIMOHUB_NOMAD_CLIENT_HOST must be a hostname or IPv4 address');
     }
+  }
+
+  async close(): Promise<void> {
+    if (this.dispatcher) await (this.closing ??= this.dispatcher.close());
   }
 
   private id(sandbox: string, userId?: string) {
@@ -207,13 +229,15 @@ export class Nomad {
     }
     if (options.body !== undefined) headers.set('content-type', 'application/json');
     const method = options.method ?? 'GET';
-    const response = await fetch(url, {
+    const init: RequestInit & { dispatcher?: Agent } = {
       method,
       headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
       redirect: 'error',
       signal,
-    });
+      ...(this.dispatcher ? { dispatcher: this.dispatcher } : {}),
+    };
+    const response = await fetch(url, init);
     if (!response.ok) {
       await response.body?.cancel();
       throw new NomadError(response.status, method);
